@@ -1,0 +1,92 @@
+# Geo Proxy Configuration
+#
+# Default config for running Geo Proxy as a sidecar to Kvrocks/Redis.
+# Copy this to geoproxy.yaml and customize.
+
+proxy:
+  # Address the proxy listens on for Redis client connections.
+  listen_addr: ":6379"
+
+  # Address the proxy listens on for inbound peer sync connections.
+  # Leave empty to disable inbound peer accept (e.g. pure spoke).
+  peer_listen_addr: ":16379"
+
+  # Region identifier (e.g. "beijing", "singapore", "frankfurt").
+  region: "beijing"
+
+  # Mode controls the surface presented to RESP clients.
+  #   standalone — vanilla Redis (default)
+  #   cluster    — proxy answers CLUSTER SLOTS/NODES/SHARDS/etc. so cluster
+  #                clients (redis-cli -c, lettuce, jedis) can connect.
+  mode: "standalone"
+
+  # When mode=cluster, the host:port advertised in CLUSTER topology replies.
+  # Leave empty to derive from listen_addr.
+  # cluster_announce_host: "10.1.2.3"
+  # cluster_announce_port: 6379
+
+  # NOTE: GeoProxy uses a strict command WHITELIST. Any command that is not
+  # explicitly modeled as CRDT (SET/DEL/INCR/HSET/HDEL families) or whitelisted
+  # as a safe passthrough (reads, INFO, PING, ...) is REJECTED with -ERR.
+  #
+  # In particular, list/set/zset/stream/pubsub mutations (LPUSH/SADD/ZADD/
+  # XADD/PUBLISH/...) are denied unconditionally because their elements are
+  # non-identifiable across regions and cannot be CRDT-merged in a sidecar.
+  # Workloads that need those types must use one of the supported topologies:
+  #   - "single region" (route the workload to one region only)
+  #   - "single writer + global readers" (star topology, downstream read-only)
+  # See GeoProxy_Design.md §6 for the rationale.
+
+backend:
+  # Local backend(s). For a single backend, just use addresses + mode.
+  # For fan-out across multiple local backends, use the `instances` form below.
+  mode: "standalone"
+  addresses:
+    - "127.0.0.1:6666"
+  # password: ""
+  pool_size: 64
+
+  # instances:
+  #   - addresses: ["127.0.0.1:6666"]
+  #     mode: standalone
+  #     pool_size: 64
+  #   - addresses: ["127.0.0.1:6667"]
+  #     mode: standalone
+  #     pool_size: 64
+
+peers:
+  # Bidirectional CRDT peers (multi-master, multi-region).
+  # - region: "singapore"
+  #   addr: "sg-geoproxy.internal:16379"
+
+targets:
+  # One-way star-topology fan-out targets (no merge-back).
+  # - region: "frankfurt"
+  #   addr: "de-geoproxy.internal:16379"
+
+sync:
+  # Directory for the durable WAL (outbox). Required for crash recovery.
+  wal_dir: "/var/lib/geoproxy/wal"
+
+  # WAL fsync mode: always (safest), batch (periodic sync), os (fastest).
+  wal_sync_mode: "always"
+
+  # Directory for per-key vector clock + ts snapshots.
+  vclock_dir: "/var/lib/geoproxy/vclock"
+
+  # Cap on the in-memory dedup set used for counter (PN-Counter) ops.
+  # 0 → 100k.
+  counter_dedup_capacity: 0
+
+  # State snapshot interval (seconds). The proxy periodically materializes
+  # current backend state + per-key vclock metadata into snap-<seq>.snap under
+  # wal_dir, so a long-disconnected peer can catch up without scanning the
+  # live backend. 0 = disabled.
+  snapshot_interval_seconds: 600
+
+logging:
+  # Log level: debug, info, warn, error.
+  level: "info"
+
+  # Log format: json, console.
+  format: "console"

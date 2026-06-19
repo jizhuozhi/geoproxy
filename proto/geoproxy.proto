@@ -1,0 +1,160 @@
+syntax = "proto3";
+
+package geoproxy.v1;
+
+option go_package = "github.com/geoproxy/geoproxy/proto;pb";
+
+// =====================================================================
+// VectorClock
+// =====================================================================
+//
+// Each proxy replica owns a stable replica_id (string). The vclock is a
+// map from replica_id -> monotonic counter.
+//
+//   a <= b   iff   forall r: a[r] <= b[r]
+//   a || b   iff   exists r: a[r] < b[r]  AND  exists s: a[s] > b[s]
+//
+// Concurrent writes (a || b) are resolved by LWW (timestamp_ms tiebreak
+// by origin_replica) for String/Hash, or by additive merge for Counter.
+message VectorClock {
+  map<string, uint64> counters = 1;
+}
+
+// =====================================================================
+// OpType: the canonical CRDT-level operation set
+// =====================================================================
+//
+// All client-facing commands (SET/SETNX/GETSET/HSET/HMSET/HINCRBY/...)
+// are reduced to these atomic operations BEFORE they enter the WAL. This
+// keeps the cross-region wire protocol minimal and merge logic in one
+// place.
+enum OpType {
+  OP_UNKNOWN     = 0;
+  OP_SET_STRING  = 1;  // String LWW: write key -> value (with ts, vclock)
+  OP_DELETE_KEY  = 2;  // Tombstone-by-LWW: delete key (with ts, vclock)
+  OP_SET_FIELD   = 3;  // Hash per-field LWW: write key.field -> value
+  OP_DELETE_FIELD = 4; // Hash per-field tombstone: delete key.field
+  OP_DELTA       = 5;  // PN-Counter delta (+/-) with DedupID
+  OP_EXPIRE      = 6;  // TTL LWW: set/clear expiration on key
+}
+
+// =====================================================================
+// WalEntry: one row of the per-proxy outbox.
+// =====================================================================
+//
+// Stored as length-prefixed proto records inside segmented WAL files.
+// Drained per-target with independent watermarks.
+message WalEntry {
+  uint64       seq_id        = 1;   // local monotonic seq
+  OpType       op            = 2;
+  string       key           = 3;
+  string       field         = 4;   // only for OP_SET_FIELD / OP_DELETE_FIELD
+  bytes        value         = 5;   // string value, or sint64 delta varint, or expire payload
+  int64        timestamp_ms  = 6;   // wall-clock ts for LWW
+  VectorClock  vclock        = 7;   // vclock AFTER this op
+  string       origin_replica = 8;  // replica that produced this op (LWW tiebreak)
+  string       dedup_id      = 9;   // counter dedup; per-(origin,seq) unique
+  int64        expire_at_ms  = 10;  // OP_EXPIRE: absolute expiration (0 = PERSIST)
+}
+
+// =====================================================================
+// Cross-region sync wire protocol
+// =====================================================================
+
+// Hello is exchanged once at stream start. Each side advertises its
+// known vclock so the receiver can decide between FULL_SYNC vs
+// incremental tailing.
+message Hello {
+  string      region        = 1;
+  string      replica_id    = 2;
+  VectorClock known_vclock  = 3;
+  uint64      last_applied_seq_from_peer = 4; // optional: per-peer tail position
+}
+
+message HelloAck {
+  string      region        = 1;
+  string      replica_id    = 2;
+  VectorClock known_vclock  = 3;
+  bool        need_full_sync = 4;
+}
+
+// SyncBatch carries one or more WalEntry-equivalent operations forward.
+message SyncBatch {
+  string             source_region  = 1;
+  string             source_replica = 2;
+  uint64             batch_seq      = 3;  // remote-side seq for ack/dedup
+  repeated WalEntry  entries        = 4;
+  VectorClock        batch_end_vclock = 5;
+  bool               from_snapshot  = 6;  // if true, recipient suppresses re-emit
+}
+
+message SyncAck {
+  uint64 last_batch_seq = 1;
+  uint64 last_applied_seq = 2;
+  VectorClock ack_vclock = 3;
+  int64  server_time_ms = 4;
+}
+
+// =====================================================================
+// Snapshot: state-of-world for long-disconnect catch-up
+// =====================================================================
+message SnapshotEntry {
+  OpType      op           = 1;  // SET_STRING / SET_FIELD only
+  string      key          = 2;
+  string      field        = 3;
+  bytes       value        = 4;
+  int64       timestamp_ms = 5;
+  VectorClock vclock       = 6;
+  string      origin_replica = 7;
+  int64       expire_at_ms = 8;
+}
+
+message SnapshotHeader {
+  uint32 version    = 1;
+  uint64 seq_up_to  = 2;
+  int64  created_at_ms = 3;
+  string source_region = 4;
+  string source_replica = 5;
+}
+
+// SnapshotFile binary layout:
+//   <varint length><SnapshotHeader bytes>
+//   <varint length><SnapshotEntry bytes>
+//   ...
+//   (repeated until EOF)
+
+// =====================================================================
+// gRPC service
+// =====================================================================
+service GeoSync {
+  // SyncStream is the main bidirectional channel between two proxies.
+  // First message in EACH direction MUST be a Hello/HelloAck wrapped in
+  // an Envelope, then SyncBatch/SyncAck flow.
+  rpc SyncStream(stream Envelope) returns (stream Envelope);
+
+  // FullSync is invoked on demand when Hello indicates the peer is too
+  // far behind WAL retention.
+  rpc FullSync(FullSyncRequest) returns (stream Envelope);
+}
+
+message Envelope {
+  oneof msg {
+    Hello       hello      = 1;
+    HelloAck    hello_ack  = 2;
+    SyncBatch   batch      = 3;
+    SyncAck     ack        = 4;
+    SnapshotHeader snapshot_header = 5;
+    SnapshotEntry  snapshot_entry  = 6;
+    SnapshotEnd    snapshot_end    = 7;
+  }
+}
+
+message SnapshotEnd {
+  uint64 seq_up_to = 1; // tail will continue from seq_up_to+1
+}
+
+message FullSyncRequest {
+  string      region       = 1;
+  string      replica_id   = 2;
+  VectorClock known_vclock = 3;
+}

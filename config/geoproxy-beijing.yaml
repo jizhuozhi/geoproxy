@@ -1,0 +1,28 @@
+# Beijing node — bidirectional CRDT peer with Singapore.
+#
+# Run on Beijing host:
+#   geoproxy --config geoproxy-beijing.yaml
+
+proxy:
+  listen_addr: ":6379"
+  peer_listen_addr: ":16379"
+  region: "beijing"
+
+backend:
+  mode: "standalone"
+  addresses:
+    - "127.0.0.1:6666"
+  pool_size: 64
+
+peers:
+  - region: "singapore"
+    addr: "sg-geoproxy.internal:16379"
+
+sync:
+  wal_dir: "/var/lib/geoproxy/wal"
+  wal_sync_mode: "always"
+  vclock_dir: "/var/lib/geoproxy/vclock"
+
+logging:
+  level: "info"
+  format: "console"

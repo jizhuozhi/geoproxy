@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/geoproxy/geoproxy/internal/backend"
 	"github.com/geoproxy/geoproxy/internal/crdt"
@@ -106,6 +107,77 @@ func (m *Manager) LatestSeq() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.upTo
+}
+
+// MaintainOnce runs ONE iteration of the snapshot+compact loop:
+//
+//  1. Build a fresh snapshot reflecting the proxy's current state.
+//     The captured seq_up_to is the highest seq seen up to that
+//     moment; subsequent appends will be served by tail-replay on top
+//     of the snapshot.
+//
+//  2. Compact the WAL: drop sealed segments whose entire contents are
+//     covered by BOTH (a) the snapshot we just built AND (b) every
+//     registered peer's ack watermark. The intersection is what's
+//     truly free to delete:
+//
+//       - the snapshot guarantees we won't need those entries for
+//         metadata replay on this node's restart, and
+//       - the peer ack watermarks guarantee we won't need them to
+//         ship to a still-behind peer.
+//
+//     Without (b), removing a segment would orphan a peer that had
+//     fallen behind below seq_up_to. Without (a), a restart would
+//     find an empty WAL but no snapshot to recover from. We need
+//     BOTH to advance the GC frontier.
+func (m *Manager) MaintainOnce(ctx context.Context) error {
+	upTo, _, err := m.Build(ctx)
+	if err != nil {
+		return err
+	}
+	floor := upTo
+	for _, peerSeq := range m.wal.Targets() {
+		if peerSeq < floor {
+			floor = peerSeq
+		}
+	}
+	if floor == 0 {
+		return nil
+	}
+	// CompactBefore deletes segments with endSeq < floor+1; we want to
+	// drop segments wholly <= floor, so pass floor+1.
+	return m.wal.CompactBefore(floor + 1)
+}
+
+// Run starts a background loop that calls MaintainOnce every interval.
+// Returns a stop function the caller MUST invoke at shutdown to drain
+// the loop. interval <= 0 disables periodic builds (caller may still
+// invoke MaintainOnce manually, useful for tests).
+func (m *Manager) Run(interval time.Duration, logErr func(error)) (stop func()) {
+	if interval <= 0 {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := m.MaintainOnce(ctx); err != nil && logErr != nil {
+					logErr(err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // Build constructs a fresh snapshot file. seqUpTo is captured BEFORE

@@ -152,9 +152,24 @@ func (x *VectorClock) GetCounters() map[string]uint64 {
 //
 // Stored as length-prefixed proto records inside segmented WAL files.
 // Drained per-target with independent watermarks.
+//
+// Two seq fields are intentionally separate:
+//
+//   - seq_id is a LOCAL WAL position, assigned by whichever WAL is
+//     appending the record. It is used for outbox book-keeping
+//     (segment indexing, per-target watermark, GetUnackedFor cursor).
+//     Each region's WAL has its own seq_id namespace.
+//
+//   - origin_seq is a GLOBAL identifier assigned ONCE by the origin
+//     region when the entry first enters the system, and is preserved
+//     verbatim through any number of relays. It is used for cross-
+//     region dedup (seen[origin] watermark). With the gossip-style
+//     "remote-wins also re-WAL" topology, the same logical event can
+//     arrive on multiple paths with different local seq_id values; the
+//     dedup key MUST be (origin_replica, origin_seq), not seq_id.
 type WalEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SeqId         uint64                 `protobuf:"varint,1,opt,name=seq_id,json=seqId,proto3" json:"seq_id,omitempty"` // local monotonic seq
+	SeqId         uint64                 `protobuf:"varint,1,opt,name=seq_id,json=seqId,proto3" json:"seq_id,omitempty"` // local WAL seq, set by THIS region's WAL on append
 	Op            OpType                 `protobuf:"varint,2,opt,name=op,proto3,enum=geoproxy.v1.OpType" json:"op,omitempty"`
 	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
 	Field         string                 `protobuf:"bytes,4,opt,name=field,proto3" json:"field,omitempty"`                                      // only for OP_SET_FIELD / OP_DELETE_FIELD
@@ -164,6 +179,7 @@ type WalEntry struct {
 	OriginReplica string                 `protobuf:"bytes,8,opt,name=origin_replica,json=originReplica,proto3" json:"origin_replica,omitempty"` // replica that produced this op (LWW tiebreak)
 	DedupId       string                 `protobuf:"bytes,9,opt,name=dedup_id,json=dedupId,proto3" json:"dedup_id,omitempty"`                   // counter dedup; per-(origin,seq) unique
 	ExpireAtMs    int64                  `protobuf:"varint,10,opt,name=expire_at_ms,json=expireAtMs,proto3" json:"expire_at_ms,omitempty"`      // OP_EXPIRE: absolute expiration (0 = PERSIST)
+	OriginSeq     uint64                 `protobuf:"varint,11,opt,name=origin_seq,json=originSeq,proto3" json:"origin_seq,omitempty"`           // global per-origin monotonic id, set ONCE by origin region
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -264,6 +280,13 @@ func (x *WalEntry) GetDedupId() string {
 func (x *WalEntry) GetExpireAtMs() int64 {
 	if x != nil {
 		return x.ExpireAtMs
+	}
+	return 0
+}
+
+func (x *WalEntry) GetOriginSeq() uint64 {
+	if x != nil {
+		return x.OriginSeq
 	}
 	return 0
 }
@@ -573,6 +596,7 @@ type SnapshotEntry struct {
 	Vclock        *VectorClock           `protobuf:"bytes,6,opt,name=vclock,proto3" json:"vclock,omitempty"`
 	OriginReplica string                 `protobuf:"bytes,7,opt,name=origin_replica,json=originReplica,proto3" json:"origin_replica,omitempty"`
 	ExpireAtMs    int64                  `protobuf:"varint,8,opt,name=expire_at_ms,json=expireAtMs,proto3" json:"expire_at_ms,omitempty"`
+	OriginSeq     uint64                 `protobuf:"varint,9,opt,name=origin_seq,json=originSeq,proto3" json:"origin_seq,omitempty"` // see WalEntry.origin_seq; lets late joiner seed dedup watermark
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -659,6 +683,13 @@ func (x *SnapshotEntry) GetOriginReplica() string {
 func (x *SnapshotEntry) GetExpireAtMs() int64 {
 	if x != nil {
 		return x.ExpireAtMs
+	}
+	return 0
+}
+
+func (x *SnapshotEntry) GetOriginSeq() uint64 {
+	if x != nil {
+		return x.OriginSeq
 	}
 	return 0
 }
@@ -1014,7 +1045,7 @@ const file_proto_geoproxy_proto_rawDesc = "" +
 	"\bcounters\x18\x01 \x03(\v2&.geoproxy.v1.VectorClock.CountersEntryR\bcounters\x1a;\n" +
 	"\rCountersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xbd\x02\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xdc\x02\n" +
 	"\bWalEntry\x12\x15\n" +
 	"\x06seq_id\x18\x01 \x01(\x04R\x05seqId\x12#\n" +
 	"\x02op\x18\x02 \x01(\x0e2\x13.geoproxy.v1.OpTypeR\x02op\x12\x10\n" +
@@ -1027,7 +1058,9 @@ const file_proto_geoproxy_proto_rawDesc = "" +
 	"\bdedup_id\x18\t \x01(\tR\adedupId\x12 \n" +
 	"\fexpire_at_ms\x18\n" +
 	" \x01(\x03R\n" +
-	"expireAtMs\"\xb7\x01\n" +
+	"expireAtMs\x12\x1d\n" +
+	"\n" +
+	"origin_seq\x18\v \x01(\x04R\toriginSeq\"\xb7\x01\n" +
 	"\x05Hello\x12\x16\n" +
 	"\x06region\x18\x01 \x01(\tR\x06region\x12\x1d\n" +
 	"\n" +
@@ -1052,7 +1085,7 @@ const file_proto_geoproxy_proto_rawDesc = "" +
 	"\x10last_applied_seq\x18\x02 \x01(\x04R\x0elastAppliedSeq\x127\n" +
 	"\n" +
 	"ack_vclock\x18\x03 \x01(\v2\x18.geoproxy.v1.VectorClockR\tackVclock\x12$\n" +
-	"\x0eserver_time_ms\x18\x04 \x01(\x03R\fserverTimeMs\"\x90\x02\n" +
+	"\x0eserver_time_ms\x18\x04 \x01(\x03R\fserverTimeMs\"\xaf\x02\n" +
 	"\rSnapshotEntry\x12#\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x13.geoproxy.v1.OpTypeR\x02op\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
@@ -1062,7 +1095,9 @@ const file_proto_geoproxy_proto_rawDesc = "" +
 	"\x06vclock\x18\x06 \x01(\v2\x18.geoproxy.v1.VectorClockR\x06vclock\x12%\n" +
 	"\x0eorigin_replica\x18\a \x01(\tR\roriginReplica\x12 \n" +
 	"\fexpire_at_ms\x18\b \x01(\x03R\n" +
-	"expireAtMs\"\xb6\x01\n" +
+	"expireAtMs\x12\x1d\n" +
+	"\n" +
+	"origin_seq\x18\t \x01(\x04R\toriginSeq\"\xb6\x01\n" +
 	"\x0eSnapshotHeader\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12\x1a\n" +
 	"\tseq_up_to\x18\x02 \x01(\x04R\aseqUpTo\x12\"\n" +

@@ -368,7 +368,31 @@ func (l *linkSession) outbound(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if len(entries) == 0 {
+		// Loop-prevention filter: do not ship an entry back to its
+		// own origin. With gossip-style replay (remote-wins entries
+		// re-WAL on the receiver), the WAL may contain entries
+		// originating from `l.remote` itself. Sending them back is
+		// pure waste — peer would dedup them via origin watermark
+		// anyway, but we save bandwidth and one round-trip's worth
+		// of LWW work by filtering here. We still bump the per-target
+		// watermark for filtered entries so the WAL can GC.
+		filtered := entries[:0]
+		var maxFilteredSeq uint64
+		for _, e := range entries {
+			if e.OriginReplica == l.remote {
+				if e.SeqId > maxFilteredSeq {
+					maxFilteredSeq = e.SeqId
+				}
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+		if maxFilteredSeq > 0 {
+			if err := l.wal.AckTarget(l.remote, maxFilteredSeq); err != nil {
+				return err
+			}
+		}
+		if len(filtered) == 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -380,7 +404,7 @@ func (l *linkSession) outbound(ctx context.Context) error {
 		batch := &pb.SyncBatch{
 			SourceRegion:  l.local,
 			SourceReplica: l.local,
-			Entries:       entries,
+			Entries:       filtered,
 		}
 		if err := l.enqueueSend(ctx, &pb.Envelope{Msg: &pb.Envelope_Batch{Batch: batch}}); err != nil {
 			return err

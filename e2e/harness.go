@@ -82,6 +82,9 @@ func NewCluster(tb testing.TB, size int) *Cluster {
 		}
 		router := proxy.NewRouter()
 		disp := proxy.NewDispatcher(name, be, router, vs, w)
+		if err := disp.Restore(); err != nil {
+			tb.Fatal(err)
+		}
 
 		syncSrv := &syncpkg.Server{
 			Local: name, Region: name,

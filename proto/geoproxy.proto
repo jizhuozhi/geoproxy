@@ -44,8 +44,23 @@ enum OpType {
 //
 // Stored as length-prefixed proto records inside segmented WAL files.
 // Drained per-target with independent watermarks.
+//
+// Two seq fields are intentionally separate:
+//
+//   - seq_id is a LOCAL WAL position, assigned by whichever WAL is
+//     appending the record. It is used for outbox book-keeping
+//     (segment indexing, per-target watermark, GetUnackedFor cursor).
+//     Each region's WAL has its own seq_id namespace.
+//
+//   - origin_seq is a GLOBAL identifier assigned ONCE by the origin
+//     region when the entry first enters the system, and is preserved
+//     verbatim through any number of relays. It is used for cross-
+//     region dedup (seen[origin] watermark). With the gossip-style
+//     "remote-wins also re-WAL" topology, the same logical event can
+//     arrive on multiple paths with different local seq_id values; the
+//     dedup key MUST be (origin_replica, origin_seq), not seq_id.
 message WalEntry {
-  uint64       seq_id        = 1;   // local monotonic seq
+  uint64       seq_id        = 1;   // local WAL seq, set by THIS region's WAL on append
   OpType       op            = 2;
   string       key           = 3;
   string       field         = 4;   // only for OP_SET_FIELD / OP_DELETE_FIELD
@@ -55,6 +70,7 @@ message WalEntry {
   string       origin_replica = 8;  // replica that produced this op (LWW tiebreak)
   string       dedup_id      = 9;   // counter dedup; per-(origin,seq) unique
   int64        expire_at_ms  = 10;  // OP_EXPIRE: absolute expiration (0 = PERSIST)
+  uint64       origin_seq    = 11;  // global per-origin monotonic id, set ONCE by origin region
 }
 
 // =====================================================================
@@ -107,6 +123,7 @@ message SnapshotEntry {
   VectorClock vclock       = 6;
   string      origin_replica = 7;
   int64       expire_at_ms = 8;
+  uint64      origin_seq   = 9;  // see WalEntry.origin_seq; lets late joiner seed dedup watermark
 }
 
 message SnapshotHeader {

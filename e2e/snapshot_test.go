@@ -103,7 +103,7 @@ func TestFullSyncCatchUp(t *testing.T) {
 		if e == nil {
 			continue // header
 		}
-		if err := lateDisp.ApplyRemote(ctx, &pb.WalEntry{
+		if err := lateDisp.ApplyFromSnapshot(ctx, &pb.WalEntry{
 			Op: e.Op, Key: e.Key, Field: e.Field, Value: e.Value,
 			TimestampMs: e.TimestampMs, Vclock: e.Vclock,
 			OriginReplica: e.OriginReplica, ExpireAtMs: e.ExpireAtMs,

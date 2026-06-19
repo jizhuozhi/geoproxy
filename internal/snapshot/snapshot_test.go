@@ -103,13 +103,15 @@ func TestSnapshotBuildAndApply(t *testing.T) {
 		t.Logf("snapshot seqUpTo=%d path=%s", seq, path)
 	}
 
-	// Replay snapshot into dst by invoking ApplyRemote on each
-	// SnapshotEntry repackaged as a WalEntry.
+	// Replay snapshot into dst by invoking ApplyFromSnapshot on each
+	// SnapshotEntry repackaged as a WalEntry. ApplyFromSnapshot does
+	// NOT re-WAL or advance dedup watermarks (snapshots are state, not
+	// events) — distinct from ApplyRemote which is for live entries.
 	_, err = src.snap.StreamLatest(ctx, func(env *pb.Envelope) error {
 		switch m := env.Msg.(type) {
 		case *pb.Envelope_SnapshotEntry:
 			e := m.SnapshotEntry
-			return dst.disp.ApplyRemote(ctx, &pb.WalEntry{
+			return dst.disp.ApplyFromSnapshot(ctx, &pb.WalEntry{
 				Op: e.Op, Key: e.Key, Field: e.Field, Value: e.Value,
 				TimestampMs: e.TimestampMs, Vclock: e.Vclock,
 				OriginReplica: e.OriginReplica, ExpireAtMs: e.ExpireAtMs,
@@ -162,5 +164,83 @@ func TestSnapshotEmpty(t *testing.T) {
 	}
 	if headers != 1 || entries != 0 || ends != 1 {
 		t.Errorf("got headers=%d entries=%d ends=%d, want 1/0/1", headers, entries, ends)
+	}
+}
+
+// TestMaintainOnceCompactsWAL: WAL with a registered peer fully ack'd,
+// MaintainOnce must take min(snapshot.upTo, peer.ack) and compact.
+// We construct several segments by lowering SegmentMaxSize, append
+// many entries, ack everything, then verify compaction removed sealed
+// segments.
+func TestMaintainOnceCompactsWAL(t *testing.T) {
+	tmp := t.TempDir()
+	mr := miniredis.RunT(t)
+	be := backend.New(backend.Config{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = be.Close() })
+
+	w, err := wal.Open(wal.Options{Dir: filepath.Join(tmp, "wal"), SegmentMaxSize: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	vs, err := crdt.OpenVClockStore(filepath.Join(tmp, "meta", "vclock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	mgr, err := Open(Options{
+		Dir: filepath.Join(tmp, "snap"), Region: "A", LocalReplica: "A",
+		Backend: be, VStore: vs, WAL: w,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// register a peer (commit watermark is min over registered peers)
+	w.RegisterTarget("B")
+
+	// Append enough records to force several segment rolls.
+	for i := 0; i < 50; i++ {
+		_, err := w.Append(&pb.WalEntry{
+			Op: pb.OpType_OP_SET_STRING, Key: "k",
+			Value:         []byte("padding-padding-padding-padding"),
+			OriginReplica: "A", OriginSeq: uint64(i + 1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	walDir := filepath.Join(tmp, "wal")
+	matches, _ := filepath.Glob(filepath.Join(walDir, "*.wal"))
+	preCompact := len(matches)
+	if preCompact < 2 {
+		t.Fatalf("expected multiple segments, got %d", preCompact)
+	}
+
+	// Peer B not yet ack'd anything: MaintainOnce builds snapshot but
+	// must NOT compact (floor = min(snapUpTo, 0) = 0).
+	if err := mgr.MaintainOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	matches, _ = filepath.Glob(filepath.Join(walDir, "*.wal"))
+	if len(matches) != preCompact {
+		t.Errorf("MaintainOnce compacted with peer at 0: pre=%d now=%d", preCompact, len(matches))
+	}
+
+	// Ack peer past the tail; now compaction can advance.
+	if err := w.AckTarget("B", w.NextSeq()-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.MaintainOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	matches, _ = filepath.Glob(filepath.Join(walDir, "*.wal"))
+	postCompact := len(matches)
+	if postCompact >= preCompact {
+		t.Errorf("compaction did not reduce segment count: pre=%d post=%d", preCompact, postCompact)
 	}
 }

@@ -5,13 +5,16 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/geoproxy/geoproxy/internal/backend"
 	"github.com/geoproxy/geoproxy/internal/crdt"
 	"github.com/geoproxy/geoproxy/internal/proxy"
-	syncpkg "github.com/geoproxy/geoproxy/internal/sync"
 	"github.com/geoproxy/geoproxy/internal/server"
+	"github.com/geoproxy/geoproxy/internal/snapshot"
+	syncpkg "github.com/geoproxy/geoproxy/internal/sync"
 	"github.com/geoproxy/geoproxy/internal/wal"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -43,6 +46,10 @@ type Config struct {
 		ListenAddr string   `yaml:"listen_addr"`
 		Peers      []string `yaml:"peers"`
 	} `yaml:"sync"`
+	Snapshot struct {
+		Dir         string `yaml:"dir"`           // optional override; defaults to <wal.dir>/../snapshot
+		IntervalSec int    `yaml:"interval_sec"`  // 0 -> disabled
+	} `yaml:"snapshot"`
 }
 
 func main() {
@@ -86,11 +93,36 @@ func main() {
 
 	router := proxy.NewRouter()
 	disp := proxy.NewDispatcher(cfg.Proxy.ReplicaID, be, router, vs, w)
+	if err := disp.Restore(); err != nil {
+		log.Fatalf("dispatcher restore: %v", err)
+	}
 
 	syncSrv := &syncpkg.Server{
 		Local: cfg.Proxy.ReplicaID, Region: cfg.Proxy.Region,
 		Dispatcher: disp, WAL: w, Logger: logger,
 	}
+
+	// Snapshot manager: serves FullSync to far-behind peers AND drives
+	// periodic WAL compaction. The compact frontier is the intersection
+	// of (snapshot.seq_up_to, min peer ack) — see Manager.MaintainOnce.
+	snapDir := cfg.Snapshot.Dir
+	if snapDir == "" {
+		snapDir = filepath.Join(filepath.Dir(cfg.WAL.Dir), "snapshot")
+	}
+	snapMgr, err := snapshot.Open(snapshot.Options{
+		Dir: snapDir, Region: cfg.Proxy.Region, LocalReplica: cfg.Proxy.ReplicaID,
+		Backend: be, VStore: vs, WAL: w,
+	})
+	if err != nil {
+		log.Fatalf("open snapshot manager: %v", err)
+	}
+	syncSrv.Snapshotter = snapMgr
+	if cfg.Snapshot.IntervalSec > 0 {
+		stopSnap := snapMgr.Run(time.Duration(cfg.Snapshot.IntervalSec)*time.Second,
+			func(err error) { logger.Warn("snapshot maintain failed", zap.Error(err)) })
+		defer stopSnap()
+	}
+
 	if cfg.Sync.ListenAddr != "" {
 		if err := syncSrv.Listen(cfg.Sync.ListenAddr); err != nil {
 			log.Fatalf("sync listen: %v", err)

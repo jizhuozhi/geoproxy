@@ -39,13 +39,24 @@ type Dispatcher struct {
 	NowMillis func() int64 // injectable clock for tests
 	NextDedup func() string
 
-	// vcMu guards localVClock. ALL paths that observe-then-mutate the
-	// proxy's notion of "now-in-logical-time" (local writes via
-	// Dispatch, remote merges via ApplyRemote) acquire this lock.
-	// Without it, concurrent local writes + concurrent remote applies
-	// can lose increments. The dedup counter uses a separate atomic.
+	// vcMu guards localVClock and nextOriginSeq. ALL paths that
+	// observe-then-mutate the proxy's notion of "now-in-logical-time"
+	// (local writes via Dispatch, remote merges via ApplyRemote)
+	// acquire this lock. Without it, concurrent local writes +
+	// concurrent remote applies can lose increments. The dedup counter
+	// uses a separate atomic.
 	vcMu        sync.Mutex
 	localVClock crdt.VClock
+
+	// nextOriginSeq is the GLOBAL per-origin monotonic id this region
+	// will assign to the next locally-produced WalEntry. Unlike
+	// wal.SeqId (which is reassigned by every region's WAL on
+	// re-append), origin_seq is stamped ONCE on local writes and
+	// preserved verbatim through gossip relays. It is durable: on
+	// startup we initialise it from max(localVClock[Replica], any
+	// observed entry's OriginSeq) so we never reuse a value across
+	// process restarts.
+	nextOriginSeq uint64
 
 	// applyMu serialises BOTH local-write CRDT handlers (counter RMW
 	// on Observed map) AND remote ApplyRemote calls. In the mesh
@@ -80,14 +91,70 @@ func NewDispatcher(replica string, b *backend.Backend, r *Router, vs *crdt.VCloc
 	return d
 }
 
-// bumpLocal increments the local replica's vclock under the lock and
-// returns a snapshot suitable for use as "vclock AFTER this op". All
-// CRDT-write-producing handlers go through this helper.
-func (d *Dispatcher) bumpLocal() (crdt.VClock, int64) {
+// Restore rebuilds the dispatcher's in-memory state from the durable
+// WAL. It MUST be called once after NewDispatcher and before the proxy
+// starts accepting client traffic or peer streams. It performs three
+// things:
+//
+//  1. Re-derives nextOriginSeq from the highest OriginSeq we ourselves
+//     ever produced. This is the SOLE source of truth for "next id we
+//     hand out" — relying on localVClock would understate the true
+//     value when origin_seq has skipped vclock increments (e.g. coupled
+//     SET+EXPIRE reuses a single vclock bump but stamps two origin_seq
+//     values).
+//
+//  2. Re-derives seen[origin] watermarks from every relayed entry we
+//     have on disk. Without this, a process restart would let a peer
+//     re-deliver entries we already booked, double-counting counters
+//     and triggering spurious LWW recomputations.
+//
+//  3. Re-derives localVClock by merging in the vclock of every entry
+//     in the WAL — both ours and relayed. This guarantees future
+//     bumpLocal() returns a vclock strictly greater than anything
+//     we've ever observed.
+//
+// Note: the CRDT meta store (VClockStore) is rebuilt from its own
+// JSON snapshot independently. Eventually we will move it under the
+// same WAL replay; for now both are persisted and Restore is purely
+// additive.
+func (d *Dispatcher) Restore() error {
+	d.vcMu.Lock()
+	defer d.vcMu.Unlock()
+	d.applyMu.Lock()
+	defer d.applyMu.Unlock()
+
+	return d.WAL.ScanAll(func(e *pb.WalEntry) (bool, error) {
+		// origin watermark
+		if e.OriginReplica != "" && e.OriginSeq > 0 {
+			if e.OriginReplica == d.Replica {
+				if e.OriginSeq > d.nextOriginSeq {
+					d.nextOriginSeq = e.OriginSeq
+				}
+			} else {
+				if e.OriginSeq > d.seen[e.OriginReplica] {
+					d.seen[e.OriginReplica] = e.OriginSeq
+				}
+			}
+		}
+		// vclock high-water
+		if e.Vclock != nil {
+			d.localVClock.Merge(crdt.FromProto(e.Vclock))
+		}
+		return true, nil
+	})
+}
+
+// bumpLocal increments the local replica's vclock and origin-seq
+// counter under the lock and returns a snapshot suitable for use as
+// "vclock AFTER this op" plus the freshly-allocated origin_seq for
+// stamping the WalEntry. All CRDT-write-producing handlers go through
+// this helper.
+func (d *Dispatcher) bumpLocal() (crdt.VClock, int64, uint64) {
 	d.vcMu.Lock()
 	defer d.vcMu.Unlock()
 	d.localVClock.Inc(d.Replica)
-	return d.localVClock.Clone(), d.NowMillis()
+	d.nextOriginSeq++
+	return d.localVClock.Clone(), d.NowMillis(), d.nextOriginSeq
 }
 
 // mergeLocal updates the local vclock to dominate `other`. Used by the
@@ -196,7 +263,7 @@ func (d *Dispatcher) crdt(ctx context.Context, c *resp.Command, w *resp.Writer) 
 // applySetString is the canonical String LWW write path. It is shared
 // by every command that ends up assigning a whole-key value.
 func (d *Dispatcher) applySetString(ctx context.Context, key string, value []byte, expireAtMs int64) (*pb.WalEntry, error) {
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 
 	// Update CRDT meta
 	d.VStore.Put(key, "", crdt.MetaKindString, &crdt.Meta{
@@ -216,14 +283,22 @@ func (d *Dispatcher) applySetString(ctx context.Context, key string, value []byt
 	entry := &pb.WalEntry{
 		Op: pb.OpType_OP_SET_STRING, Key: key, Value: value,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica,
+		OriginSeq: oseq,
 	}
 	if _, err := d.WAL.Append(entry); err != nil {
 		return nil, err
 	}
 	if expireAtMs > 0 {
+		// Coupled-expire's own origin_seq: bump again so the two ops
+		// have distinct (origin, origin_seq) identities. Both are
+		// produced by the same local write but they carry independent
+		// LWW witnesses on different MetaKinds, so they must dedup
+		// independently on peers.
+		_, _, eoseq := d.bumpLocal()
 		exp := &pb.WalEntry{
 			Op: pb.OpType_OP_EXPIRE, Key: key, ExpireAtMs: expireAtMs,
 			TimestampMs: ts, Vclock: vc.Clone().ToProto(), OriginReplica: d.Replica,
+			OriginSeq: eoseq,
 		}
 		if _, err := d.WAL.Append(exp); err != nil {
 			return nil, err
@@ -401,7 +476,7 @@ func (d *Dispatcher) handleAppend(ctx context.Context, c *resp.Command, w *resp.
 }
 
 func (d *Dispatcher) applyDelete(ctx context.Context, key string) error {
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 
 	// Tombstone meta on the string slot. We also blow away field-level
 	// metadata for the same key — Redis DEL erases the key entirely.
@@ -418,6 +493,7 @@ func (d *Dispatcher) applyDelete(ctx context.Context, key string) error {
 	_, err := d.WAL.Append(&pb.WalEntry{
 		Op: pb.OpType_OP_DELETE_KEY, Key: key,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica,
+		OriginSeq: oseq,
 	})
 	return err
 }
@@ -454,7 +530,7 @@ func (d *Dispatcher) applyDelta(ctx context.Context, key string, delta int64) (i
 	d.applyMu.Lock()
 	defer d.applyMu.Unlock()
 
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 
 	// Update Observed map: bump our own component, never decrement.
 	prev := d.VStore.Get(key, "", crdt.MetaKindCounter)
@@ -477,6 +553,7 @@ func (d *Dispatcher) applyDelta(ctx context.Context, key string, delta int64) (i
 	_, err = d.WAL.Append(&pb.WalEntry{
 		Op: pb.OpType_OP_DELTA, Key: key, Value: deltaBytes,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica, DedupId: dedup,
+		OriginSeq: oseq,
 	})
 	return cur, err
 }
@@ -532,7 +609,7 @@ func (d *Dispatcher) handleIncrByFloat(ctx context.Context, c *resp.Command, w *
 // -----------------------------------------------------------------
 
 func (d *Dispatcher) applySetField(ctx context.Context, key, field string, value []byte) error {
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 
 	d.VStore.Put(key, field, crdt.MetaKindField, &crdt.Meta{
 		Kind: crdt.MetaKindField, VClock: vc, TS: ts, Origin: d.Replica,
@@ -543,12 +620,13 @@ func (d *Dispatcher) applySetField(ctx context.Context, key, field string, value
 	_, err := d.WAL.Append(&pb.WalEntry{
 		Op: pb.OpType_OP_SET_FIELD, Key: key, Field: field, Value: value,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica,
+		OriginSeq: oseq,
 	})
 	return err
 }
 
 func (d *Dispatcher) applyDelField(ctx context.Context, key, field string) (bool, error) {
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 
 	d.VStore.Put(key, field, crdt.MetaKindField, &crdt.Meta{
 		Kind: crdt.MetaKindField, VClock: vc, TS: ts, Origin: d.Replica, Tombstone: true,
@@ -560,6 +638,7 @@ func (d *Dispatcher) applyDelField(ctx context.Context, key, field string) (bool
 	_, err = d.WAL.Append(&pb.WalEntry{
 		Op: pb.OpType_OP_DELETE_FIELD, Key: key, Field: field,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica,
+		OriginSeq: oseq,
 	})
 	return n > 0, err
 }
@@ -735,7 +814,7 @@ func (d *Dispatcher) handlePersist(ctx context.Context, c *resp.Command, w *resp
 }
 
 func (d *Dispatcher) applyExpire(ctx context.Context, key string, expireAtMs int64) error {
-	vc, ts := d.bumpLocal()
+	vc, ts, oseq := d.bumpLocal()
 	d.VStore.Put(key, "", crdt.MetaKindExpire, &crdt.Meta{
 		Kind: crdt.MetaKindExpire, VClock: vc, TS: ts, Origin: d.Replica, ExpireAt: expireAtMs,
 	})
@@ -743,6 +822,7 @@ func (d *Dispatcher) applyExpire(ctx context.Context, key string, expireAtMs int
 	_, err := d.WAL.Append(&pb.WalEntry{
 		Op: pb.OpType_OP_EXPIRE, Key: key, ExpireAtMs: expireAtMs,
 		TimestampMs: ts, Vclock: vc.ToProto(), OriginReplica: d.Replica,
+		OriginSeq: oseq,
 	})
 	return err
 }

@@ -400,6 +400,72 @@ func (w *WAL) GetUnackedFor(target string, maxBatch int) ([]*pb.WalEntry, error)
 	return out, nil
 }
 
+// ScanAll iterates every record in seq-id order across all segments,
+// from the lowest seq still on disk through the active tail. The
+// callback returns (continue, err); returning false stops cleanly.
+//
+// Used by:
+//   - dispatcher startup recovery (rebuild in-memory CRDT state +
+//     nextOriginSeq from durable log; see proxy.Dispatcher.Restore)
+//   - tests inspecting the on-disk log
+//
+// ScanAll skips segments that have been compacted away (their entries
+// are then assumed to be subsumed by a snapshot covering them).
+func (w *WAL) ScanAll(cb func(*pb.WalEntry) (bool, error)) error {
+	w.mu.Lock()
+	segs := append([]*segment(nil), w.segments...)
+	w.mu.Unlock()
+	for _, seg := range segs {
+		f, err := os.Open(seg.path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		stop := false
+		err = scanRecords(f, func(e *pb.WalEntry) (bool, error) {
+			cont, err := cb(e)
+			if !cont {
+				stop = true
+			}
+			return cont, err
+		})
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
+	}
+	return nil
+}
+
+// FirstSegmentStart returns the first seq covered by any segment still
+// on disk, or 0 if the WAL is empty. Useful to decide whether a
+// snapshot's seq_up_to + 1 is still tail-replayable from the WAL.
+func (w *WAL) FirstSegmentStart() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.segments) == 0 {
+		return 0
+	}
+	return w.segments[0].id
+}
+
+// FirstSegmentPath returns the on-disk path of the lowest-seq segment
+// (any of the segments works for filepath.Dir purposes). Returns ""
+// if no segments exist. Test-only helper.
+func (w *WAL) FirstSegmentPath() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.segments) == 0 {
+		return ""
+	}
+	return w.segments[0].path
+}
+
 // Notify returns a channel that's signalled (non-blocking) whenever new
 // records are appended. Receivers re-poll GetUnackedFor on signal.
 func (w *WAL) Notify() <-chan struct{} {

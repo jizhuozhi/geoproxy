@@ -169,6 +169,12 @@ func (p *PeerLink) Start() {
 	go p.loop()
 }
 
+// RemoteAddr returns the configured remote peer address. Useful for
+// tests that need to identify a specific link in a mesh.
+func (p *PeerLink) RemoteAddr() string {
+	return p.cfg.RemoteAddr
+}
+
 // Stop closes the channel; the loop exits at its next backoff.
 func (p *PeerLink) Stop() {
 	p.mu.Lock()

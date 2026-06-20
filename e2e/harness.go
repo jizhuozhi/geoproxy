@@ -12,6 +12,7 @@ package e2e
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/geoproxy/geoproxy/e2e/testcerts"
 	"github.com/geoproxy/geoproxy/internal/backend"
 	"github.com/geoproxy/geoproxy/internal/crdt"
 	"github.com/geoproxy/geoproxy/internal/proxy"
@@ -53,9 +55,47 @@ type Cluster struct {
 	tb    testing.TB
 }
 
+// ClusterOptions tweaks NewCluster. Zero value gives the historical
+// plaintext mesh; set TLS to exercise the production-shaped path.
+type ClusterOptions struct {
+	// TLS, when non-nil, builds an mTLS-protected mesh. Each Node
+	// gets its own (cert, key) issued by TLS.PKI for replica id
+	// "repN", and the server side is set to VerifyReplicaID — so a
+	// peer that lies about its ReplicaId (vs cert) will be rejected.
+	TLS *TLSOptions
+}
+
+// TLSOptions carries the PKI material the harness uses to wire up an
+// mTLS mesh. NewClusterTLS is the convenience constructor that fills
+// this in; tests can also build it manually to e.g. inject a foreign
+// CA for negative tests.
+type TLSOptions struct {
+	PKI *testcerts.PKI
+	// VerifyReplicaID toggles strict identity binding on the server
+	// side. Defaults to true via NewClusterTLS.
+	VerifyReplicaID bool
+}
+
 // NewCluster spins up size proxies, each with its own miniredis backend,
-// fully mesh-connected. All resources are cleaned up via t.Cleanup.
+// fully mesh-connected over plaintext gRPC. All resources are cleaned
+// up via t.Cleanup. This is the legacy constructor preserved for the
+// majority of tests that don't need TLS coverage.
 func NewCluster(tb testing.TB, size int) *Cluster {
+	return NewClusterWith(tb, size, ClusterOptions{})
+}
+
+// NewClusterTLS spins up size proxies meshed with mTLS using a fresh
+// in-process CA (see e2e/testcerts). Identity binding is on.
+func NewClusterTLS(tb testing.TB, size int) *Cluster {
+	tb.Helper()
+	pki := testcerts.New(tb)
+	return NewClusterWith(tb, size, ClusterOptions{
+		TLS: &TLSOptions{PKI: pki, VerifyReplicaID: true},
+	})
+}
+
+// NewClusterWith is the full-fat constructor.
+func NewClusterWith(tb testing.TB, size int, opts ClusterOptions) *Cluster {
 	tb.Helper()
 	c := &Cluster{tb: tb}
 	tmp := tb.TempDir()
@@ -90,6 +130,21 @@ func NewCluster(tb testing.TB, size int) *Cluster {
 			Local: name, Region: name,
 			Dispatcher: disp, WAL: w, Logger: logger,
 		}
+		if opts.TLS != nil {
+			certFile, keyFile := opts.TLS.PKI.IssueReplica(name)
+			files := syncpkg.TLSFiles{
+				CertFile:          certFile,
+				KeyFile:           keyFile,
+				CAFile:            opts.TLS.PKI.CAFile,
+				RequireClientCert: true,
+			}
+			srvTLS, err := files.BuildServerTLS()
+			if err != nil {
+				tb.Fatalf("build server TLS for %s: %v", name, err)
+			}
+			syncSrv.TLS = srvTLS
+			syncSrv.VerifyReplicaID = opts.TLS.VerifyReplicaID
+		}
 		if err := syncSrv.Listen(freePort(tb)); err != nil {
 			tb.Fatal(err)
 		}
@@ -118,11 +173,15 @@ func NewCluster(tb testing.TB, size int) *Cluster {
 			if i == j {
 				continue
 			}
-			link := syncpkg.NewPeerLink(syncpkg.PeerLinkConfig{
+			cfg := syncpkg.PeerLinkConfig{
 				LocalReplica: n.Name, LocalRegion: n.Name,
 				RemoteAddr: peer.SyncSrv.Addr(),
 				Logger:     logger, Dispatcher: n.Dispatcher, WAL: n.WAL,
-			})
+			}
+			if opts.TLS != nil {
+				cfg.TLS = mustClientTLS(tb, opts.TLS.PKI, n.Name)
+			}
+			link := syncpkg.NewPeerLink(cfg)
 			link.Start()
 			n.PeerLinks = append(n.PeerLinks, link)
 			tb.Cleanup(link.Stop)
@@ -132,6 +191,28 @@ func NewCluster(tb testing.TB, size int) *Cluster {
 	// commands. 200ms is more than enough on local TCP.
 	time.Sleep(200 * time.Millisecond)
 	return c
+}
+
+// mustClientTLS builds the client-side *tls.Config for replica `name`
+// using cert material from pki. ServerName is "127.0.0.1" because the
+// harness dials 127.0.0.1:port and our test certs include 127.0.0.1
+// as an IP SAN. The (cert, key) pair carries the SPIFFE identity
+// spiffe://geoproxy/replica/<name>; the receiving server cross-checks
+// that against the Hello.ReplicaId we send.
+func mustClientTLS(tb testing.TB, pki *testcerts.PKI, name string) *tls.Config {
+	tb.Helper()
+	certFile, keyFile := pki.IssueReplica(name)
+	files := syncpkg.TLSFiles{
+		CertFile:   certFile,
+		KeyFile:    keyFile,
+		CAFile:     pki.CAFile,
+		ServerName: "127.0.0.1",
+	}
+	cfg, err := files.BuildClientTLS()
+	if err != nil {
+		tb.Fatalf("build client TLS for %s: %v", name, err)
+	}
+	return cfg
 }
 
 // Client returns a fresh go-redis client connected to node[i]'s

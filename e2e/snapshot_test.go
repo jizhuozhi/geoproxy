@@ -16,6 +16,7 @@ import (
 	pb "github.com/geoproxy/geoproxy/proto"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // TestFullSyncCatchUp: A late-joining replica calls FullSync on an
@@ -76,7 +77,8 @@ func TestFullSyncCatchUp(t *testing.T) {
 	})
 	lateDisp := proxy.NewDispatcher("late", lateBE, proxy.NewRouter(), lateVS, lateW)
 
-	conn, err := grpc.NewClient(srcNode.SyncSrv.Addr(), grpc.WithInsecure())
+	conn, err := grpc.NewClient(srcNode.SyncSrv.Addr(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}

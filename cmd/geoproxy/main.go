@@ -45,6 +45,27 @@ type Config struct {
 	Sync struct {
 		ListenAddr string   `yaml:"listen_addr"`
 		Peers      []string `yaml:"peers"`
+		// TLS protects the cross-region replication channel. In
+		// production this MUST be set: WAL entries (including the
+		// timestamp/vclock/origin tuple that drives LWW) flow over
+		// this RPC; on a plaintext link an active attacker can flip
+		// the LWW winner and silently rewrite global state.
+		TLS struct {
+			// Empty CertFile disables TLS (development only).
+			CertFile string `yaml:"cert_file"`
+			KeyFile  string `yaml:"key_file"`
+			// CAFile is the bundle that signed peer certs.
+			CAFile string `yaml:"ca_file"`
+			// RequireClientCert turns on mTLS on the server side.
+			RequireClientCert bool `yaml:"require_client_cert"`
+			// VerifyReplicaID makes the server cross-check the
+			// Hello.ReplicaId against the peer cert's identity
+			// (SPIFFE/URI/DNS SAN or CN). Without this, anyone in
+			// the trust domain can impersonate any replica.
+			VerifyReplicaID bool `yaml:"verify_replica_id"`
+			// ServerName overrides SNI for outbound dials.
+			ServerName string `yaml:"server_name"`
+		} `yaml:"tls"`
 	} `yaml:"sync"`
 	Snapshot struct {
 		Dir         string `yaml:"dir"`           // optional override; defaults to <wal.dir>/../snapshot
@@ -102,6 +123,30 @@ func main() {
 		Dispatcher: disp, WAL: w, Logger: logger,
 	}
 
+	// Wire up TLS for the sync RPC. We resolve both the server-side
+	// (*tls.Config) and the per-peer client-side configs once here.
+	tlsFiles := syncpkg.TLSFiles{
+		CertFile:          cfg.Sync.TLS.CertFile,
+		KeyFile:           cfg.Sync.TLS.KeyFile,
+		CAFile:            cfg.Sync.TLS.CAFile,
+		RequireClientCert: cfg.Sync.TLS.RequireClientCert,
+		ServerName:        cfg.Sync.TLS.ServerName,
+		VerifyReplicaID:   cfg.Sync.TLS.VerifyReplicaID,
+	}
+	srvTLS, err := tlsFiles.BuildServerTLS()
+	if err != nil {
+		log.Fatalf("sync TLS (server): %v", err)
+	}
+	syncSrv.TLS = srvTLS
+	syncSrv.VerifyReplicaID = tlsFiles.VerifyReplicaID
+	if srvTLS == nil {
+		logger.Warn("sync TLS disabled — plaintext peer transport (use only in development)")
+	}
+	cliTLS, err := tlsFiles.BuildClientTLS()
+	if err != nil {
+		log.Fatalf("sync TLS (client): %v", err)
+	}
+
 	// Snapshot manager: serves FullSync to far-behind peers AND drives
 	// periodic WAL compaction. The compact frontier is the intersection
 	// of (snapshot.seq_up_to, min peer ack) — see Manager.MaintainOnce.
@@ -135,6 +180,7 @@ func main() {
 		link := syncpkg.NewPeerLink(syncpkg.PeerLinkConfig{
 			LocalReplica: cfg.Proxy.ReplicaID, LocalRegion: cfg.Proxy.Region,
 			RemoteAddr: peer, Logger: logger, Dispatcher: disp, WAL: w,
+			TLS: cliTLS,
 		})
 		link.Start()
 		defer link.Stop()

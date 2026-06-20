@@ -15,6 +15,7 @@ package sync
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,17 @@ import (
 	pb "github.com/geoproxy/geoproxy/proto"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 )
+
+// handshakeTimeout caps how long we wait for the gRPC handshake +
+// Hello/HelloAck round-trip on a single dial attempt. Without it,
+// grpc.NewClient (which is lazy) can leave Send/Recv blocked
+// effectively forever when the remote end is silent, defeating the
+// PeerLink dial loop's exponential backoff.
+const handshakeTimeout = 5 * time.Second
 
 // Server hosts the SyncStream RPC for incoming peer connections.
 type Server struct {
@@ -38,6 +49,19 @@ type Server struct {
 	WAL        *wal.WAL
 	Logger     *zap.Logger
 	Snapshotter Snapshotter
+
+	// TLS, if non-nil, is applied to the inbound gRPC server. With
+	// ClientAuth = RequireAndVerifyClientCert it gives us mTLS. If
+	// nil, the listener is plaintext (development only).
+	TLS *tls.Config
+	// VerifyReplicaID, when true, makes SyncStream cross-check the
+	// peer's claimed Hello.ReplicaId against the identity carried in
+	// its X.509 cert (SPIFFE/URI/DNS/CN, see tls.go). Anybody can
+	// SEND a Hello with arbitrary ReplicaId; only the cert-bound
+	// identity is trustworthy. Should always be true in production
+	// alongside TLS != nil.
+	VerifyReplicaID bool
+
 	mu         sync.Mutex
 	gs         *grpc.Server
 	listening  net.Listener
@@ -57,7 +81,11 @@ func (s *Server) Listen(addr string) error {
 	}
 	s.mu.Lock()
 	s.listening = l
-	s.gs = grpc.NewServer()
+	var opts []grpc.ServerOption
+	if s.TLS != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(s.TLS)))
+	}
+	s.gs = grpc.NewServer(opts...)
 	pb.RegisterGeoSyncServer(s.gs, s)
 	s.mu.Unlock()
 	go func() {
@@ -96,6 +124,15 @@ func (s *Server) SyncStream(stream pb.GeoSync_SyncStreamServer) error {
 	hello := first.GetHello()
 	if hello == nil {
 		return errors.New("expected Hello as first message")
+	}
+	if s.VerifyReplicaID {
+		if err := verifyHelloIdentity(stream.Context(), hello.ReplicaId); err != nil {
+			s.Logger.Warn("rejecting peer: identity mismatch",
+				zap.String("local", s.Local),
+				zap.String("claimed_replica", hello.ReplicaId),
+				zap.Error(err))
+			return err
+		}
 	}
 	s.Logger.Info("peer connected (server side)",
 		zap.String("local", s.Local), zap.String("remote_region", hello.Region),
@@ -147,6 +184,10 @@ type PeerLinkConfig struct {
 	Logger       *zap.Logger
 	Dispatcher   *proxy.Dispatcher
 	WAL          *wal.WAL
+	// TLS, if non-nil, makes the dial use TLS (mTLS when the
+	// underlying tls.Config carries client Certificates and a CA
+	// pool). If nil, the dial uses plaintext (development only).
+	TLS *tls.Config
 }
 
 // PeerLink owns the dial loop + bidirectional pump for one remote peer.
@@ -219,8 +260,17 @@ func (p *PeerLink) loop() {
 }
 
 func (p *PeerLink) connectOnce() error {
+	// Pick transport credentials. nil TLS means plaintext, which is
+	// only acceptable in dev/test; production wires p.cfg.TLS up to
+	// a CA-issued cert pair (see tls.go).
+	var creds credentials.TransportCredentials
+	if p.cfg.TLS != nil {
+		creds = credentials.NewTLS(p.cfg.TLS)
+	} else {
+		creds = insecure.NewCredentials()
+	}
 	conn, err := grpc.NewClient(p.cfg.RemoteAddr,
-		grpc.WithInsecure(),
+		grpc.WithTransportCredentials(creds),
 	)
 	if err != nil {
 		return err
@@ -238,8 +288,19 @@ func (p *PeerLink) connectOnce() error {
 	cli := pb.NewGeoSyncClient(conn)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// grpc.NewClient is lazy: it does NOT establish the TCP/TLS
+	// connection up-front, so a dead remote surfaces only when we
+	// drive a send/recv. Without an upper bound, the Hello round-
+	// trip below can block forever, defeating the dial loop's
+	// exponential backoff. The stream's ctx must outlive the
+	// handshake (it carries the steady-state pump too), so we arm a
+	// timer that cancels the stream ctx if Hello/HelloAck doesn't
+	// finish in time, and stop the timer on success.
+	hsTimer := time.AfterFunc(handshakeTimeout, cancel)
 	stream, err := cli.SyncStream(ctx)
 	if err != nil {
+		hsTimer.Stop()
 		return err
 	}
 
@@ -248,12 +309,17 @@ func (p *PeerLink) connectOnce() error {
 			Region: p.cfg.LocalRegion, ReplicaId: p.cfg.LocalReplica,
 		}},
 	}); err != nil {
+		hsTimer.Stop()
 		return err
 	}
 	first, err := stream.Recv()
 	if err != nil {
+		hsTimer.Stop()
 		return err
 	}
+	// Handshake done — disarm the timeout; the long-lived pump from
+	// link.run uses this same ctx and must NOT be cancelled at 5s.
+	hsTimer.Stop()
 	ack := first.GetHelloAck()
 	if ack == nil {
 		return errors.New("expected HelloAck")
@@ -460,4 +526,38 @@ func (l *linkSession) applyBatch(ctx context.Context, b *pb.SyncBatch) error {
 		LastAppliedSeq: lastSeq,
 		ServerTimeMs:   time.Now().UnixMilli(),
 	}}})
+}
+
+// verifyHelloIdentity confirms that the replica id the peer asserted in
+// Hello.ReplicaId matches the identity carried by its TLS client cert.
+// This is the linchpin of cross-region trust: without it, anyone able
+// to reach the peer port can declare itself any replica and get its
+// WAL entries applied with full LWW authority. With it, the set of
+// replicas a node will trust as a given id is exactly the set the CA
+// has minted certificates for.
+//
+// Returns an error suitable for returning straight out of the RPC
+// (becomes the gRPC error the client sees and triggers the dialer's
+// backoff loop).
+func verifyHelloIdentity(ctx context.Context, claimed string) error {
+	pr, ok := peer.FromContext(ctx)
+	if !ok {
+		return errors.New("no peer info on stream context (TLS required)")
+	}
+	tlsInfo, ok := pr.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return errors.New("peer not using TLS (mTLS required for VerifyReplicaID)")
+	}
+	chains := tlsInfo.State.VerifiedChains
+	if len(chains) == 0 || len(chains[0]) == 0 {
+		return errors.New("peer presented no verified chain (client cert required)")
+	}
+	got := extractReplicaID(chains[0][0])
+	if got == "" {
+		return errors.New("peer cert has no recognisable replica identity (need SPIFFE/URI/DNS SAN or CN)")
+	}
+	if got != claimed {
+		return fmt.Errorf("Hello.ReplicaId=%q does not match cert identity %q", claimed, got)
+	}
+	return nil
 }

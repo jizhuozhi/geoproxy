@@ -84,6 +84,27 @@ sync:
   # live backend. 0 = disabled.
   snapshot_interval_seconds: 600
 
+  # Transport security for the cross-region replication RPC.
+  #
+  # In production this MUST be configured: WAL entries — including the
+  # (timestamp, vclock, origin) tuple that drives LWW — flow over this
+  # channel. On a plaintext link a passive observer reads every value
+  # the application SETs, and an active attacker can flip the LWW
+  # winner by mutating timestamp_ms in flight, silently rewriting
+  # global state. Empty cert_file disables TLS (development only).
+  tls:
+    cert_file: ""                  # PEM, this node's cert
+    key_file: ""                   # PEM, matching private key
+    ca_file: ""                    # PEM, the CA that signed peer certs
+    require_client_cert: true      # mTLS — server demands a peer cert
+    verify_replica_id: true        # cross-check Hello.ReplicaId against
+                                   # the peer cert's SPIFFE/URI/DNS SAN
+                                   # (or CN). Without this, any holder
+                                   # of ANY cert in the trust domain
+                                   # can impersonate any replica.
+    server_name: ""                # SNI override; empty = derive from
+                                   # the peer addr (peers[].addr host)
+
 logging:
   # Log level: debug, info, warn, error.
   level: "info"
